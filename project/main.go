@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"time"
 
@@ -157,6 +158,59 @@ func receiveMessage(verifierConn *snet.Conn) lib.TestResult{
 	return msg
 }
 
+type CarbonIntensityResult struct {
+    HopsMissingCarbonInfo int
+    TotalCarbonFootprint int64
+}
+
+func Reduce(carbonIntensity []int64, initial CarbonIntensityResult) CarbonIntensityResult {
+	acc := initial
+
+	for _, intensity := range carbonIntensity {
+		if intensity < 0 {
+				acc.HopsMissingCarbonInfo++
+		} else {
+				acc.TotalCarbonFootprint += intensity
+		}
+	}
+
+	return acc
+}
+
+func findLowestCarbonIntensityPath(paths []snet.Path) int {
+	  bestIndex := -1
+    bestResult := CarbonIntensityResult{
+        HopsMissingCarbonInfo: math.MaxInt,
+        TotalCarbonFootprint:  0,
+    }
+
+	for i, path := range paths {
+		metadata := path.Metadata()
+
+		var result CarbonIntensityResult
+		result = Reduce(
+				metadata.CarbonIntensity,
+				CarbonIntensityResult{},
+		)
+
+		// Prefer path with fewer hops missing carbon info
+		if result.HopsMissingCarbonInfo < bestResult.HopsMissingCarbonInfo {
+				bestIndex = i
+				bestResult = result
+				continue
+		}
+
+		// If missing hops is equal, prefer path with lowest carbon footprint
+		if result.HopsMissingCarbonInfo == bestResult.HopsMissingCarbonInfo &&
+				result.TotalCarbonFootprint < bestResult.TotalCarbonFootprint {
+				bestIndex = i
+				bestResult = result
+		}
+	}
+
+  return bestIndex
+}
+
 func Test01() error {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
 	defer cancel()
@@ -294,7 +348,49 @@ func Test02() error {
 }
 
 func Test10() error {
-	// TODO
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+	
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err 
+	}
+	log.Info("Successful connection to daemon");
+	defer scionDaemon.Close()
+
+	// path selection
+	var paths []snet.Path
+	paths, err = retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+	
+	targetPathIdx := findLowestCarbonIntensityPath(paths)
+	targetPath := paths[targetPathIdx]
+
+	verifierConn, err := connectToVerifier(ctx, scionDaemon, targetPath)
+	if err != nil {
+		log.Error("Error while connecting to verifier", "err", err)
+		return err 
+	}	
+	defer verifierConn.Close()
+	
+	msg01 := lib.Test{
+		ID:      lib.MinimizeCarbonIntensity,
+		Payload: nil,
+	}
+
+	sendMessage(verifierConn, msg01)
+	res := receiveMessage(verifierConn)
+	
+	if res.State != lib.TestPassed {
+		return fmt.Errorf("Test 10 failed: %s", res.State)
+	}
+
+	log.Info("Test 10 passed")
 	return nil
 }
 
