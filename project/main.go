@@ -15,6 +15,7 @@ import (
 	"github.com/scionproto/scion/pkg/private/common"
 	"github.com/scionproto/scion/pkg/private/serrors"
 	"github.com/scionproto/scion/pkg/snet"
+	scionpath "github.com/scionproto/scion/pkg/snet/path"
 
 	"gitlab.inf.ethz.ch/PRV-PERRIG/netsec-course/project-scion/lib"
 )
@@ -401,6 +402,69 @@ func findValidGeoFencingPaths(paths []snet.Path, mode string, countries []string
     return validIndices
 }
 
+func findShortestOrderedPath(paths []snet.Path) snet.Path {
+    bestIndex := -1
+    bestLength := math.MaxInt
+    var bestInterfaceIDs []common.IFIDType
+
+    for i, path := range paths {
+        metadata := path.Metadata()
+        if metadata == nil {
+            continue
+        }
+
+        interfaces := metadata.Interfaces
+        pathLength := len(interfaces)
+
+        interfaceIDs := make([]common.IFIDType, 0, pathLength)
+        for _, iface := range interfaces {
+            interfaceIDs = append(interfaceIDs, iface.ID)
+        }
+
+        if pathLength < bestLength ||
+				(pathLength == bestLength && (bestIndex == -1 || compareInterfaceIDs(interfaceIDs, bestInterfaceIDs))) {
+            bestIndex = i
+            bestLength = pathLength
+            bestInterfaceIDs = interfaceIDs
+        }
+    }
+		if bestIndex == -1 {
+        return nil
+    }
+
+    return paths[bestIndex]
+}
+
+func pathSupportsEPIC(path snet.Path) bool {
+    if path == nil {
+        return false
+    }
+
+    metadata := path.Metadata()
+    if metadata == nil {
+        return false
+    }
+
+    return metadata.EpicAuths.SupportsEpic()
+}
+
+func findBestEPICPath(paths []snet.Path) snet.Path {
+    var candidatePaths []snet.Path
+
+    for _, path := range paths {
+        if pathSupportsEPIC(path) {
+            candidatePaths = append(candidatePaths, path)
+        }
+    }
+
+    // If no paths support EPIC, consider all paths
+    if len(candidatePaths) == 0 {
+        candidatePaths = paths
+    }
+
+    return findShortestOrderedPath(candidatePaths)
+}
+
 func Test01() error {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
 	defer cancel()
@@ -481,8 +545,8 @@ func Test02() error {
 	var res lib.TestResult
 
 	msg = lib.Test{
-			ID:      lib.BasicMultipathTest,
-			Payload: nil,
+		ID:      lib.BasicMultipathTest,
+		Payload: nil,
 	}
 
 	sendMessage(verifierConn, msg)
@@ -511,22 +575,22 @@ func Test02() error {
 	}
 
 	for i := 1; i <= msgesToSend; i++ {
-			targetPath := paths[i]
+		targetPath := paths[i]
 
-			verifierConn, err := connectToVerifier(ctx, scionDaemon, targetPath)
-				if err != nil {
-					log.Error("Error while connecting to SCION daemon", "err", err)
-					return err 
-				}
+		verifierConn, err := connectToVerifier(ctx, scionDaemon, targetPath)
+		if err != nil {
+			log.Error("Error while connecting to SCION daemon", "err", err)
+			return err 
+		}
 
-			msg := lib.Test{
-					ID:      lib.BasicMultipathTest,
-					Payload: nil,
-			}
+		msg := lib.Test{
+			ID:      lib.BasicMultipathTest,
+			Payload: nil,
+		}
 
-			sendMessage(verifierConn, msg)
-			res = receiveMessage(verifierConn)
-			verifierConn.Close()
+		sendMessage(verifierConn, msg)
+		res = receiveMessage(verifierConn)
+		verifierConn.Close()
 	}
 
 	if res.State != lib.TestPassed {
@@ -748,7 +812,84 @@ func Test12() error {
 }
 
 func Test20() error {
-	// TODO
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+	
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err 
+	}
+	log.Info("Successful connection to daemon");
+	defer scionDaemon.Close()
+
+	var paths []snet.Path
+	paths, err = retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+	
+	var verifierConnection *snet.Conn
+	targetPath := findBestEPICPath(paths)
+
+	if targetPath.Metadata().EpicAuths.SupportsEpic(){
+		scionPath := targetPath.Dataplane().(scionpath.SCION)
+		epicAuths := targetPath.Metadata().EpicAuths
+
+		epicDataplane, err := scionpath.NewEPICDataplanePath(scionPath, epicAuths)	
+		if err!=nil{
+			log.Error("Error while creating epic dataplane", err)
+		}
+
+		// since we are changing the path to an epicDataplane path we have to recreate the 
+		// address needed for the verifier connection. There we also need to readd the nexthop
+		nextHop := targetPath.UnderlayNextHop()
+		if nextHop == nil {
+			log.Error("No next hop found")
+		}
+
+		remoteEPIC := snet.UDPAddr{
+			IA:   remote.IA,
+			Host: remote.Host,
+			Path: epicDataplane,
+			NextHop: nextHop,
+		}
+
+		network := &snet.SCIONNetwork{Topology: scionDaemon}
+		listenAddr := net.UDPAddr{
+			IP: net.ParseIP(local),
+			Port: 31000,
+		}
+		
+		verifierConnection, err = network.Dial(ctx, "udp", &listenAddr, &remoteEPIC)
+		if err != nil {
+			log.Error("Error while connecting to verifier", "err", err)
+		}
+	} else {
+		verifierConnection, err = connectToVerifier(ctx, scionDaemon, targetPath)
+		if err != nil {
+			log.Error("Error while connecting to verifier", "err", err)
+		}
+	}
+
+	msg := lib.Test{
+		ID: lib.EpicHiddenPathTest, 
+		Payload: nil,
+	}
+
+	sendMessage(verifierConnection, msg)
+	res := receiveMessage(verifierConnection)
+
+	if res.State != lib.TestPassed {
+		return fmt.Errorf("Test 20 failed: %s", res.State)
+	}
+
+	log.Info("Test 20 passed")
+	
+	verifierConnection.Close()
+
 	return nil
 }
 
