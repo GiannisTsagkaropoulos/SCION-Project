@@ -349,6 +349,58 @@ func findBestLatencyBandwidthPath(paths []snet.Path, maxLatency int) int {
 	return bestIndex
 }
 
+type GeoFencingRule struct {
+	Mode      string   `json:"Mode"`
+	Countries []string `json:"Countries"`
+}
+
+func isCoordValid(coord snet.GeoCoordinates, mode string, countries []string) bool {
+    countryCode := coord.Address 
+
+    isIn := false
+    for _, country := range countries {
+        if countryCode == country {
+            isIn = true
+            break
+        }
+    }
+
+    switch mode {
+    case "inside":
+        return isIn
+    case "outside":
+        return !isIn
+    default:
+        return false
+    }
+}
+
+func isPathValid(coords []snet.GeoCoordinates, mode string, countries []string) bool {
+    for _, coord := range coords {
+        if !isCoordValid(coord, mode, countries) {
+            return false
+        }
+    }
+    return true
+}
+
+func findValidGeoFencingPaths(paths []snet.Path, mode string, countries []string) []int {
+    var validIndices []int
+
+    for i, path := range paths {
+        metadata := path.Metadata()
+        if metadata == nil {
+            continue
+        }
+
+        if isPathValid(metadata.Geo, mode, countries) {
+            validIndices = append(validIndices, i)
+        }
+    }
+
+    return validIndices
+}
+
 func Test01() error {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
 	defer cancel()
@@ -614,7 +666,84 @@ func Test11() error {
 }
 
 func Test12() error {
-	// TODO
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+	
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err 
+	}
+	log.Info("Successful connection to daemon");
+	defer scionDaemon.Close()
+
+	var paths []snet.Path
+	paths, err = retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+	
+	// Sending packet via random path to get rule
+	targetPath := paths[0]
+
+	verifierConn, err := connectToVerifier(ctx, scionDaemon, targetPath)
+	if err != nil {
+		log.Error("Error while connecting to verifier", "err", err)
+		return err 
+	}	
+
+	var msg lib.Test
+	var res lib.TestResult
+
+	msg = lib.Test{
+			ID:      lib.GeofencingTest,
+			Payload: nil,
+	}
+
+	sendMessage(verifierConn, msg)
+	res = receiveMessage(verifierConn)
+	verifierConn.Close()
+
+	payloadBytes, err := json.Marshal(res.Payload)
+	if err != nil {
+			return err
+	}
+
+	var rule GeoFencingRule
+	err = json.Unmarshal(payloadBytes, &rule)
+	if err != nil {
+			return err
+	}
+
+	countries := rule.Countries
+	mode := rule.Mode
+
+	targetPathIdxs := findValidGeoFencingPaths(paths, mode, countries)
+	// all indices are valid, selecting first
+	targetPath = paths[targetPathIdxs[0]]
+
+	verifierConn, err = connectToVerifier(ctx, scionDaemon, targetPath)
+	if err != nil {
+		log.Error("Error while connecting to verifier", "err", err)
+		return err 
+	}	
+	defer verifierConn.Close()
+	
+	msg = lib.Test{
+		ID:      lib.GeofencingTest,
+		Payload: nil,
+	}
+
+	sendMessage(verifierConn, msg)
+	res = receiveMessage(verifierConn)
+	
+	if res.State != lib.TestPassed {
+		return fmt.Errorf("Test 11 failed: %s", res.State)
+	}
+
+	log.Info("Test 12 passed")
 	return nil
 }
 
