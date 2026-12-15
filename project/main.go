@@ -12,6 +12,7 @@ import (
 	"github.com/scionproto/scion/pkg/addr"
 	"github.com/scionproto/scion/pkg/daemon"
 	"github.com/scionproto/scion/pkg/log"
+	"github.com/scionproto/scion/pkg/private/common"
 	"github.com/scionproto/scion/pkg/private/serrors"
 	"github.com/scionproto/scion/pkg/snet"
 
@@ -163,7 +164,7 @@ type CarbonIntensityResult struct {
     TotalCarbonFootprint int64
 }
 
-func Reduce(carbonIntensity []int64, initial CarbonIntensityResult) CarbonIntensityResult {
+func ReduceCarbon(carbonIntensity []int64, initial CarbonIntensityResult) CarbonIntensityResult {
 	acc := initial
 
 	for _, intensity := range carbonIntensity {
@@ -188,10 +189,7 @@ func findLowestCarbonIntensityPath(paths []snet.Path) int {
 		metadata := path.Metadata()
 
 		var result CarbonIntensityResult
-		result = Reduce(
-				metadata.CarbonIntensity,
-				CarbonIntensityResult{},
-		)
+		result = ReduceCarbon(metadata.CarbonIntensity,CarbonIntensityResult{})
 
 		// Prefer path with fewer hops missing carbon info
 		if result.HopsMissingCarbonInfo < bestResult.HopsMissingCarbonInfo {
@@ -209,6 +207,146 @@ func findLowestCarbonIntensityPath(paths []snet.Path) int {
 	}
 
   return bestIndex
+}
+
+type BandwidthLatency struct {
+    HopsMissingLatency int
+    HopsMissingBandwidth int
+    PathLength int
+    PathLatency time.Duration
+    PathBandwidth uint64
+    InterfaceIDs []common.IFIDType
+}
+
+
+func compareInterfaceIDs(id1 []common.IFIDType, id2 []common.IFIDType) bool {
+	l1 := len(id1)
+	l2 := len(id2)
+    for i := 0; i < l1 && i < l2; i++ {
+        if id1[i] != id2[i] {
+            return id1[i] < id2[i]
+        }
+    }
+
+    return l1 < l2
+}
+
+
+
+func ReduceLatency(metadata *snet.PathMetadata, initial BandwidthLatency) BandwidthLatency {
+	acc := initial
+	if metadata == nil {
+    acc.HopsMissingLatency = math.MaxInt
+    acc.HopsMissingBandwidth = math.MaxInt
+    return acc
+}
+
+	acc.PathLength = len(metadata.Interfaces)
+	
+	for _, iface := range metadata.Interfaces {
+			acc.InterfaceIDs = append(acc.InterfaceIDs, iface.ID)
+	}
+
+	expectedHops := len(metadata.Interfaces) - 1
+	if expectedHops < 0 {
+		expectedHops = 0
+	}
+
+	for i := 0; i < expectedHops; i++ {
+		if i >= len(metadata.Latency) ||
+				metadata.Latency[i] < 0 {
+				acc.HopsMissingLatency++
+		} else {
+			acc.PathLatency += metadata.Latency[i]
+		}
+	}
+	
+	
+	bandwidths := metadata.Bandwidth
+	for _, bw := range bandwidths {
+		if bw == 0 {
+			acc.HopsMissingBandwidth++
+		} else {
+			if bw < acc.PathBandwidth {
+				acc.PathBandwidth = bw
+			}
+		}
+	}
+
+	return acc
+}
+
+func findBestLatencyBandwidthPath(paths []snet.Path, maxLatency int) int {
+	// Latency in paths are in nanosecond count, and our maxLatency is in milliseconds
+	latencyLimit := time.Duration(maxLatency) * time.Millisecond
+
+	bestIndex := -1
+	bestResult := BandwidthLatency{
+		HopsMissingLatency: math.MaxInt,
+		HopsMissingBandwidth: math.MaxInt,
+		PathLength: math.MaxInt,
+		PathLatency: 0,
+		PathBandwidth: math.MaxUint64,
+		InterfaceIDs: nil,
+	}
+
+	for i, path := range paths {
+		var acc BandwidthLatency
+		acc = BandwidthLatency{
+			HopsMissingLatency: math.MaxInt,
+			HopsMissingBandwidth: math.MaxInt,
+			PathLength: math.MaxInt,
+			PathLatency: 0,
+			PathBandwidth: math.MaxUint64,
+		}
+		result := ReduceLatency(path.Metadata(),acc)
+
+		// Hard latency constraint
+		if result.PathLatency > latencyLimit {
+				continue
+		}
+
+		// Prefer fewer missing latency hops
+		if result.HopsMissingLatency > bestResult.HopsMissingLatency {
+				continue
+		}
+
+		if result.HopsMissingLatency < bestResult.HopsMissingLatency {
+				bestIndex = i
+				bestResult = result
+				continue
+		}
+
+		// Prefer higher bandwidth
+		if result.PathBandwidth < bestResult.PathBandwidth {
+				continue
+		}
+
+		if result.PathBandwidth > bestResult.PathBandwidth {
+				bestIndex = i
+				bestResult = result
+				continue
+		}
+
+		// Prefer shortest path
+		if result.PathLength > bestResult.PathLength {
+				continue
+		}
+
+		if result.PathLength < bestResult.PathLength {
+				bestIndex = i
+				bestResult = result
+				continue
+		}
+
+		// Prefer lexicographically lower interface IDs
+		if compareInterfaceIDs(result.InterfaceIDs, bestResult.InterfaceIDs) {
+				bestIndex = i
+				bestResult = result
+		}
+	}
+
+	return bestIndex
 }
 
 func Test01() error {
@@ -395,7 +533,83 @@ func Test10() error {
 }
 
 func Test11() error {
-	// TODO
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+	
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err 
+	}
+	log.Info("Successful connection to daemon");
+	defer scionDaemon.Close()
+
+	var paths []snet.Path
+	paths, err = retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+	
+	// Sending packet via random path to get max latency bound in milliseconds
+	targetPath := paths[0]
+
+	verifierConn, err := connectToVerifier(ctx, scionDaemon, targetPath)
+	if err != nil {
+		log.Error("Error while connecting to verifier", "err", err)
+		return err 
+	}	
+
+	var msg lib.Test
+	var res lib.TestResult
+
+	msg = lib.Test{
+			ID:      lib.MaximizeBandwidthWithBoundedLatency,
+			Payload: nil,
+	}
+
+	sendMessage(verifierConn, msg)
+	res = receiveMessage(verifierConn)
+	verifierConn.Close()
+
+	var latencyBound int 
+		switch v := res.Payload.(type) {
+		case int:
+				latencyBound = v
+		case int64:
+				latencyBound = int(v)
+		case float64:
+				latencyBound = int(v)		
+		default:
+				return fmt.Errorf("unexpected payload type: %T", res.Payload)
+	}
+	log.Info("Latency bound received", "latencyBound", latencyBound)
+
+	targetPathIdx := findBestLatencyBandwidthPath(paths, latencyBound)
+	targetPath = paths[targetPathIdx]
+
+	verifierConn, err = connectToVerifier(ctx, scionDaemon, targetPath)
+	if err != nil {
+		log.Error("Error while connecting to verifier", "err", err)
+		return err 
+	}	
+	defer verifierConn.Close()
+	
+	msg = lib.Test{
+		ID:      lib.MaximizeBandwidthWithBoundedLatency,
+		Payload: nil,
+	}
+
+	sendMessage(verifierConn, msg)
+	res = receiveMessage(verifierConn)
+	
+	if res.State != lib.TestPassed {
+		return fmt.Errorf("Test 11 failed: %s", res.State)
+	}
+
+	log.Info("Test 11 passed")
+
 	return nil
 }
 
