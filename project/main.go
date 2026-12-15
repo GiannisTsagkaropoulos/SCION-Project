@@ -158,7 +158,7 @@ func receiveMessage(verifierConn *snet.Conn) lib.TestResult{
 }
 
 func Test01() error {
-	ctx, cancel:= context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
 	defer cancel()
 	
 	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
@@ -183,9 +183,10 @@ func Test01() error {
 
 	verifierConn, err := connectToVerifier(ctx, scionDaemon, targetPath)
 	if err != nil {
-		log.Error("Error while connecting to SCION daemon", "err", err)
+		log.Error("Error while connecting to verifier", "err", err)
 		return err 
 	}	
+	defer verifierConn.Close()
 	
 	msg01 := lib.Test{
 		ID:      lib.BasicConnectivityTest,
@@ -204,7 +205,91 @@ func Test01() error {
 }
 
 func Test02() error {
-	// TODO
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+	
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err 
+	}
+	log.Info("Successful connection to daemon");
+	defer scionDaemon.Close()
+
+	var paths []snet.Path
+	paths, err = retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+	
+	// Starting with 1st path
+	targetPath := paths[0]
+
+	verifierConn, err := connectToVerifier(ctx, scionDaemon, targetPath)
+	if err != nil {
+		log.Error("Error while connecting to verifier", "err", err)
+		return err 
+	}	
+
+	var msg lib.Test
+	var res lib.TestResult
+
+	msg = lib.Test{
+			ID:      lib.BasicMultipathTest,
+			Payload: nil,
+	}
+
+	sendMessage(verifierConn, msg)
+	res = receiveMessage(verifierConn)
+	verifierConn.Close()
+
+	var msgesToSend int 
+
+		switch v := res.Payload.(type) {
+		case int:
+				msgesToSend = v
+		case float64:
+				msgesToSend = int(v)
+		default:
+				return fmt.Errorf("unexpected payload type: %T", res.Payload)
+	}
+	log.Info("Checking paths received and asked", "requested", msgesToSend, "available", len(paths))
+
+	if msgesToSend > len(paths) {
+		log.Error(
+				"Verifier asks to test more paths than number received",
+				"requested", msgesToSend,
+				"available", len(paths),
+		)
+		return fmt.Errorf("Verifier requested %d paths, but only %d are available", msgesToSend, len(paths))
+	}
+
+	for i := 1; i <= msgesToSend; i++ {
+			targetPath := paths[i]
+
+			verifierConn, err := connectToVerifier(ctx, scionDaemon, targetPath)
+				if err != nil {
+					log.Error("Error while connecting to SCION daemon", "err", err)
+					return err 
+				}
+
+			msg := lib.Test{
+					ID:      lib.BasicMultipathTest,
+					Payload: nil,
+			}
+
+			sendMessage(verifierConn, msg)
+			res = receiveMessage(verifierConn)
+			verifierConn.Close()
+	}
+
+	if res.State != lib.TestPassed {
+		return fmt.Errorf("Test 02 failed: %s", res.State)
+	}
+
+	log.Info("Test 02 passed")
 	return nil
 }
 
