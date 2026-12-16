@@ -15,6 +15,7 @@ import (
 	"github.com/scionproto/scion/pkg/log"
 	"github.com/scionproto/scion/pkg/private/common"
 	"github.com/scionproto/scion/pkg/private/serrors"
+	slpathscion "github.com/scionproto/scion/pkg/slayers/path/scion"
 	"github.com/scionproto/scion/pkg/snet"
 	scionpath "github.com/scionproto/scion/pkg/snet/path"
 	snetpath "github.com/scionproto/scion/pkg/snet/path"
@@ -1205,7 +1206,7 @@ func Test33() error {
 	localPolicy := colonsToUnderscores(fmt.Sprintf("%s#0,0@0", localIA))
 	remoteIA := colonsToUnderscores(fmt.Sprintf("%s", remote.IA))
 	remotePolicy := fmt.Sprintf("%s#0,0@L2000 + %s#0,0@REJECT", remoteIA, remoteIA)
-	
+
 	query := fmt.Sprintf("%s + %s + 0-0#0,0@L2000 + 0-0#0,0@L1001 + 0-0#0,0@REJECT", localPolicy, remotePolicy)
 	log.Info("test33:", "query", query)
 	verifierConnection, policyFulfilled ,err := fabridConnect(ctx, scionDaemon, paths, query)
@@ -1232,9 +1233,279 @@ func Test33() error {
 	return nil
 }
 
+// Visits all hops in the order they are stored in the header,
+// collecting ingress and egress of each hop
+func interfacesAsVisited(decoded slpathscion.Decoded) ([]int, error) {
+	interfaces := []int{}
+	hopIndex := 0  // position in decoded.HopFields
+	infoIndex := 0 // position in decoded.InfoFields
+
+	// SegLen[i] = number of hopfields that belong to segment i.
+	for _, segLenRaw := range decoded.PathMeta.SegLen {
+		segLen := int(segLenRaw)
+		if segLen == 0 {
+			continue
+		}
+
+		
+		consDir := decoded.InfoFields[infoIndex].ConsDir
+
+		for k := 0; k < segLen; k++ {
+			hop := decoded.HopFields[hopIndex]
+
+			// If a hopfield corresponds to an info field which is not in 
+			// Construction Direction, ingress and egress for that hopfield are reversed.
+			var ingress, egress int
+			if consDir {
+				ingress = int(hop.ConsIngress)
+				egress = int(hop.ConsEgress)
+			} else {
+				ingress = int(hop.ConsEgress)
+				egress = int(hop.ConsIngress)
+			}
+
+			if ingress != 0 {
+				interfaces = append(interfaces, ingress)
+			}
+			if egress != 0 {
+				interfaces = append(interfaces, egress)
+			}
+			hopIndex++
+		}
+		infoIndex++
+	}
+
+	return interfaces, nil
+}
+
+func matchesReversed(pathInterfaces []snet.PathInterface, packetInterfaces []int) bool {
+	if len(pathInterfaces) != len(packetInterfaces) {
+		return false
+	}
+	last := len(pathInterfaces) - 1
+	for i := 0; i < len(packetInterfaces); i++ {
+		if int(pathInterfaces[last-i].ID) != packetInterfaces[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func asNamesSorted(pathInterfaces []snet.PathInterface) []string {
+	names := []string{}
+	for i := len(pathInterfaces) - 1; i >= 0; i-- {
+		name := pathInterfaces[i].IA.String()
+		// only add AS if it differs from the last one
+		if len(names) == 0 || names[len(names)-1] != name {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// Returns ordered list of ASes a packet from verifier traversed
+//
+// The hopfields contain only interface IDs. A path from daemon
+// (client -> verifier) has same interfaces as verifier's packet
+// (verifier -> client) but in reverse. 
+// The matching daemon's path metadata tells which AS each interface
+// belongs to
+func findASPath(paths []snet.Path, packetPath slpathscion.Decoded) ([]string, error) {
+	packetInterfaces, err := interfacesAsVisited(packetPath)
+	if err != nil {
+		return nil, err
+	}
+
+	// Find daemon path which is reverse of packet route
+	// and turn interfaces into the AS list we want
+	for _, candidate := range paths {
+		metadata := candidate.Metadata()
+		if metadata == nil {
+			continue
+		}
+		if matchesReversed(metadata.Interfaces, packetInterfaces) {
+			return asNamesSorted(metadata.Interfaces), nil
+		}
+	}
+
+	return nil, fmt.Errorf("could not match verifier reply hop fields to a retrieved path")
+}
+
+func read40Response(packetConn snet.PacketConn) (lib.TestResult, slpathscion.Decoded, error) {
+	packet := new(snet.Packet)
+	readHost := new(net.UDPAddr)
+	
+	err := packetConn.ReadFrom(packet, readHost)
+	if err != nil {
+		return lib.TestResult{}, slpathscion.Decoded{}, err
+	}
+
+	udpPayload, ok := packet.Payload.(snet.UDPPayload)
+	if !ok {
+		return lib.TestResult{}, slpathscion.Decoded{}, fmt.Errorf("unexpected payload type")
+	}
+
+	var result lib.TestResult
+	err = json.Unmarshal(udpPayload.Payload, &result)
+	if err != nil {
+		return lib.TestResult{}, slpathscion.Decoded{}, err
+	}
+
+	rawPath, ok := packet.Path.(snet.RawPath)
+	if !ok {
+		err = fmt.Errorf("unexpected path type")
+		return lib.TestResult{}, slpathscion.Decoded{}, err
+	}
+	var decodedPath slpathscion.Decoded
+	err = decodedPath.DecodeFromBytes(rawPath.Raw)
+	if err != nil {
+		return lib.TestResult{}, slpathscion.Decoded{}, err
+	}
+
+	return result, decodedPath, nil
+}
+
 func Test40() error {
-	// TODO
-	return nil
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err
+	}
+	defer scionDaemon.Close()
+
+	paths, err := retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+
+	targetPath := paths[0]
+
+	remoteAddr := remote
+	remoteAddr.Path = targetPath.Dataplane()
+	remoteAddr.NextHop = targetPath.UnderlayNextHop()
+	if remoteAddr.NextHop == nil {
+		return fmt.Errorf("no next hop found")
+	}
+
+	listenAddr := net.UDPAddr{
+		IP:   net.ParseIP(local),
+		Port: 31000,
+	}
+
+	network := &snet.SCIONNetwork{Topology: scionDaemon}
+	packetConn, err := network.OpenRaw(ctx, &listenAddr)
+	if err != nil {
+		log.Error("Error while opening raw SCION connection", "err", err)
+		return err
+	}
+	defer packetConn.Close()
+
+	localIA, err := scionDaemon.LocalIA(ctx)
+	if err != nil {
+		return err
+	}
+	localHost, err := addr.ParseHost(local)
+	if err != nil {
+		return err
+	}
+	remoteHost, err := addr.ParseHost(remoteAddr.Host.IP.String())
+	if err != nil {
+		return err
+	}
+	source := snet.SCIONAddress{
+		IA:   localIA,
+		Host: localHost,
+	}
+	destination := snet.SCIONAddress{
+		IA:   remoteAddr.IA,
+		Host: remoteHost,
+	}
+
+	msg := lib.Test{
+		ID: lib.ASFinderTest,
+		Payload: nil,
+	}
+
+	bytesMsg, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+
+	packet := &snet.Packet{
+		PacketInfo: snet.PacketInfo{
+			Destination: destination,
+			Source:      source,
+			Path:        targetPath.Dataplane(),
+			Payload: snet.UDPPayload{
+				SrcPort: uint16(listenAddr.Port),
+				DstPort: uint16(remoteAddr.Host.Port),
+				Payload: bytesMsg,
+			},
+		},
+	}
+
+	err = packetConn.WriteTo(packet, remoteAddr.NextHop)
+	if err != nil {
+		return err
+	}
+
+	for {
+		// 1. Consume messages
+		// 2. Check if test passed
+		// 3. Resend message with payload being the asPath
+		result, responsePath, err := read40Response(packetConn)
+		if err != nil {
+			return err
+		}
+
+		if result.State == lib.TestPassed {
+			log.Info("Test 40 passed")
+			return nil
+		}
+		if result.State != lib.TestRunning {
+			return fmt.Errorf("Test 40 failed")
+		}
+
+		asPath, err := findASPath(paths, responsePath)
+		if err != nil {
+			return err
+		}
+		log.Info("AS path found", "path", asPath)
+
+
+		msg = lib.Test{
+			ID: lib.ASFinderTest,
+			Payload: asPath,
+		}
+
+		bytesMsg, err := json.Marshal(msg)
+		if err != nil {
+			return err
+		}
+
+		packet := &snet.Packet{
+			PacketInfo: snet.PacketInfo{
+				Destination: destination,
+				Source:      source,
+				Path:        targetPath.Dataplane(),
+				Payload: snet.UDPPayload{
+					SrcPort: uint16(listenAddr.Port),
+					DstPort: uint16(remoteAddr.Host.Port),
+					Payload: bytesMsg,
+				},
+			},
+		}
+
+		err = packetConn.WriteTo(packet, remoteAddr.NextHop)
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func Test50() error {
