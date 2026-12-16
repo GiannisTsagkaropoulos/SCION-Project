@@ -1078,7 +1078,48 @@ func Test30() error {
 }
 
 func Test31() error {
-	// TODO
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+	
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err 
+	}
+	log.Info("Successful connection to daemon");
+	defer scionDaemon.Close()
+
+	var paths []snet.Path
+	paths, err = retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+
+	query := "0-0#0,0@L1000 + 0-0#0,0@L1001 + 0-0#0,0@REJECT"
+	verifierConnection, policyFulfilled ,err := fabridConnect(ctx, scionDaemon, paths, query)
+	if err != nil {
+		log.Error("Error while finding fabrid connection to verifier", "err", err)
+		return err
+	}
+	defer verifierConnection.Close()
+	
+
+	msg := lib.Test{
+		ID: lib.FabridPolicy1Test, 
+		Payload: policyFulfilled,
+	}
+	
+	sendMessage(verifierConnection, msg)
+	res := receiveMessage(verifierConnection)
+	
+	if res.State != lib.TestPassed {
+		return fmt.Errorf("Test 31 failed: %s", res.State)
+	}
+	
+	log.Info("Test 31 passed")
+	
 	return nil
 }
 
