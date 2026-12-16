@@ -16,6 +16,8 @@ import (
 	"github.com/scionproto/scion/pkg/private/serrors"
 	"github.com/scionproto/scion/pkg/snet"
 	scionpath "github.com/scionproto/scion/pkg/snet/path"
+	snetpath "github.com/scionproto/scion/pkg/snet/path"
+	"github.com/scionproto/scion/private/path/fabridquery"
 
 	"gitlab.inf.ethz.ch/PRV-PERRIG/netsec-course/project-scion/lib"
 )
@@ -835,10 +837,10 @@ func Test20() error {
 	targetPath := findBestEPICPath(paths)
 
 	if targetPath.Metadata().EpicAuths.SupportsEpic(){
-		scionPath := targetPath.Dataplane().(scionpath.SCION)
+		scionPath := targetPath.Dataplane().(snetpath.SCION)
 		epicAuths := targetPath.Metadata().EpicAuths
 
-		epicDataplane, err := scionpath.NewEPICDataplanePath(scionPath, epicAuths)	
+		epicDataplane, err := snetpath.NewEPICDataplanePath(scionPath, epicAuths)	
 		if err!=nil{
 			log.Error("Error while creating epic dataplane", err)
 		}
@@ -857,13 +859,13 @@ func Test20() error {
 			NextHop: nextHop,
 		}
 
-		network := &snet.SCIONNetwork{Topology: scionDaemon}
+		socketFactory := &snet.SCIONNetwork{Topology: scionDaemon}
 		listenAddr := net.UDPAddr{
 			IP: net.ParseIP(local),
 			Port: 31000,
 		}
 		
-		verifierConnection, err = network.Dial(ctx, "udp", &listenAddr, &remoteEPIC)
+		verifierConnection, err = socketFactory.Dial(ctx, "udp", &listenAddr, &remoteEPIC)
 		if err != nil {
 			log.Error("Error while connecting to verifier", "err", err)
 		}
@@ -893,8 +895,167 @@ func Test20() error {
 	return nil
 }
 
+// function `Choose` project-scion/scion/private/app/path/path.go
+// heavily influenced this fucntion
+func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []snet.Path, query string) (*snet.Conn, bool) {
+	var fabridQuery fabridquery.Expressions
+	var msgPayload bool
+
+	fabridQuery, err := fabridquery.ParseFabridQuery(query)
+	if err != nil {
+		log.Error("Error while parsing fabrid query", "err", err)
+	}
+
+	localIA, err := scionDaemon.LocalIA(ctx)
+	if err != nil {
+		log.Error("Error while extracting localIA", "err", err)
+	}
+
+	fabridConfig := scionpath.FabridConfig{
+		LocalIA: localIA,
+		LocalAddr: local,
+		DestinationIA: remote.IA,
+		DestinationAddr: remote.Host.IP.String(),
+	}
+
+	validFabridPaths := make([]snet.Path, 0, len(paths))
+
+	for _, p := range paths {
+		scionPath, isSCIONPath := p.Dataplane().(snetpath.SCION)
+		if !isSCIONPath {
+			continue
+		}
+		hopIntfs := p.Metadata().Hops()
+		ml := fabridquery.MatchList{
+			SelectedPolicies: make([]*fabridquery.Policy, len(hopIntfs)),
+		}
+		_, pols := fabridQuery.Evaluate(hopIntfs, &ml)
+
+		if !pols.Accepted() {
+			continue
+		}
+
+		fabridPath, err := snetpath.NewFABRIDDataplanePath(
+			scionPath, p.Metadata().Hops(),pols.Policies(), &fabridConfig, scionDaemon.FabridKeys,
+		)
+		if err != nil {
+			log.Error("creating fabrid path from scion path", "err", err)
+		}
+
+		resPath := snetpath.Path{
+			Src: p.Source(), 
+			Dst: p.Destination(),
+			DataplanePath: fabridPath, 
+			NextHop: p.UnderlayNextHop(), 
+			Meta: *p.Metadata(),
+		}
+
+		validFabridPaths = append(validFabridPaths, resPath)
+		msgPayload = true
+	}
+
+	if len(validFabridPaths) == 0 {
+		fabridQuery, err = fabridquery.ParseFabridQuery("0-0#0,0@0")
+		if err != nil {
+			log.Error("Error while parsing fabrid query", "err", err)
+		}
+
+		targetPath:= paths[0]
+		scionPath, _ := targetPath.Dataplane().(snetpath.SCION)
+		hopInterfaces := targetPath.Metadata().Hops()
+		ml := fabridquery.MatchList{
+			SelectedPolicies: make([]*fabridquery.Policy, len(hopInterfaces)),
+		}
+
+		_, pols:= fabridQuery.Evaluate(hopInterfaces, &ml)
+		
+		fabridPath, err := snetpath.NewFABRIDDataplanePath(
+			scionPath, targetPath.Metadata().Hops(),
+			pols.Policies(), &fabridConfig, scionDaemon.FabridKeys)
+		if err != nil {
+			log.Error("creating fabrid path from scion path", "err", err)
+		}
+
+		resPath := snetpath.Path{
+			Src: targetPath.Source(), 
+			Dst: targetPath.Destination(),
+			DataplanePath: fabridPath, 
+			NextHop: targetPath.UnderlayNextHop(), 
+			Meta: *targetPath.Metadata(),
+		}
+
+		validFabridPaths = append(validFabridPaths, resPath)
+		msgPayload = false
+	}
+	
+	targetPath := findShortestOrderedPath(validFabridPaths)
+
+	farbidDataplane := targetPath.Dataplane()
+	nextHop := targetPath.UnderlayNextHop()
+	if nextHop == nil {
+		log.Error("No next hop found")
+	}
+
+	remoteFarbid := snet.UDPAddr{
+		IA:   remote.IA,
+		Host: remote.Host,
+		Path: farbidDataplane,
+		NextHop: nextHop,
+	}
+
+	socketFactory := &snet.SCIONNetwork{Topology: scionDaemon}
+	listenAddr := net.UDPAddr{
+		IP: net.ParseIP(local),
+		Port: 31000,
+	}
+		
+	verifierConnection, err := socketFactory.Dial(ctx, "udp", &listenAddr, &remoteFarbid)
+	if err != nil {
+		log.Error("Error while connecting to verifier", "err", err)
+	}
+
+	return verifierConnection, msgPayload
+}
+
 func Test30() error {
-	// TODO
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+	
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err 
+	}
+	log.Info("Successful connection to daemon");
+	defer scionDaemon.Close()
+
+	var paths []snet.Path
+	paths, err = retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+
+	query := "0-0#0,0@0"
+	verifierConnection, _ := fabridConnect(ctx, scionDaemon, paths, query)
+
+	msg := lib.Test{
+		ID: lib.FabridConnectivityTest, 
+		Payload: nil,
+	}
+
+	sendMessage(verifierConnection, msg)
+	res := receiveMessage(verifierConnection)
+
+	if res.State != lib.TestPassed {
+		return fmt.Errorf("Test 30 failed: %s", res.State)
+	}
+
+	log.Info("Test 30 passed")
+	
+	verifierConnection.Close()
+
 	return nil
 }
 
