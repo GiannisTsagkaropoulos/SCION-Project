@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/scionproto/scion/pkg/addr"
@@ -907,6 +908,7 @@ func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []sn
 	var policyFulfilled bool
 
 	fabridQuery, err := fabridquery.ParseFabridQuery(query)
+	log.Info("fabridConnection:", "fabridQuery", fabridQuery)
 	if err != nil {
 		log.Error("Error while parsing fabrid query", "err", err)
 		return nil, false, err
@@ -932,11 +934,11 @@ func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []sn
 		if !isSCIONPath {
 			continue
 		}
-		hopIntfs := p.Metadata().Hops()
+		hopInterfaces := p.Metadata().Hops()
 		ml := fabridquery.MatchList{
-			SelectedPolicies: make([]*fabridquery.Policy, len(hopIntfs)),
+			SelectedPolicies: make([]*fabridquery.Policy, len(hopInterfaces)),
 		}
-		_, pols := fabridQuery.Evaluate(hopIntfs, &ml)
+		_, pols := fabridQuery.Evaluate(hopInterfaces, &ml)
 
 		if !pols.Accepted() {
 			continue
@@ -1123,7 +1125,6 @@ func Test31() error {
 }
 
 func Test32() error {
-	// TODO
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
 	defer cancel()
 	
@@ -1168,8 +1169,66 @@ func Test32() error {
 	return nil
 }
 
+func colonsToUnderscores(input string) string {
+	return strings.ReplaceAll(input, ":", "_")
+}
+
+
 func Test33() error {
-	// TODO
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+	
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err 
+	}
+	log.Info("Successful connection to daemon");
+	defer scionDaemon.Close()
+
+	var paths []snet.Path
+	paths, err = retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+
+	localIA, err := scionDaemon.LocalIA(ctx)
+	if err != nil {
+		log.Error("Failed to extract localIa from scion daemon", "err", err)
+		return err
+	}
+
+	log.Info("test 33:", "localIA", localIA, "remote.IA", remote.IA)
+
+	localPolicy := colonsToUnderscores(fmt.Sprintf("%s#0,0@0", localIA))
+	remoteIA := colonsToUnderscores(fmt.Sprintf("%s", remote.IA))
+	remotePolicy := fmt.Sprintf("%s#0,0@L2000 + %s#0,0@REJECT", remoteIA, remoteIA)
+	
+	query := fmt.Sprintf("%s + %s + 0-0#0,0@L2000 + 0-0#0,0@L1001 + 0-0#0,0@REJECT", localPolicy, remotePolicy)
+	log.Info("test33:", "query", query)
+	verifierConnection, policyFulfilled ,err := fabridConnect(ctx, scionDaemon, paths, query)
+	if err != nil {
+		log.Error("Error while finding fabrid connection to verifier", "err", err)
+		return err
+	}
+	defer verifierConnection.Close()
+	
+
+	msg := lib.Test{
+		ID: lib.FabridPolicy2Test, 
+		Payload: policyFulfilled,
+	}
+	
+	sendMessage(verifierConnection, msg)
+	res := receiveMessage(verifierConnection)
+	
+	if res.State != lib.TestPassed {
+		return fmt.Errorf("Test 33 failed: %s", res.State)
+	}
+	
+	log.Info("Test 33 passed")
 	return nil
 }
 
