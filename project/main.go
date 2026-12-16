@@ -115,6 +115,7 @@ func connectToVerifier(ctx context.Context, scionDaemon daemon.Connector, path s
 	nextHop := path.UnderlayNextHop()
 	if nextHop == nil {
 		log.Error("No next hop found")
+		return nil, fmt.Errorf("no next hop found") 
 	}
 	remoteAddr.NextHop = nextHop
 
@@ -843,6 +844,7 @@ func Test20() error {
 		epicDataplane, err := snetpath.NewEPICDataplanePath(scionPath, epicAuths)	
 		if err!=nil{
 			log.Error("Error while creating epic dataplane", err)
+			return err
 		}
 
 		// since we are changing the path to an epicDataplane path we have to recreate the 
@@ -850,6 +852,7 @@ func Test20() error {
 		nextHop := targetPath.UnderlayNextHop()
 		if nextHop == nil {
 			log.Error("No next hop found")
+			return fmt.Errorf("No next hop found")
 		}
 
 		remoteEPIC := snet.UDPAddr{
@@ -868,11 +871,13 @@ func Test20() error {
 		verifierConnection, err = socketFactory.Dial(ctx, "udp", &listenAddr, &remoteEPIC)
 		if err != nil {
 			log.Error("Error while connecting to verifier", "err", err)
+			return err
 		}
 	} else {
 		verifierConnection, err = connectToVerifier(ctx, scionDaemon, targetPath)
 		if err != nil {
 			log.Error("Error while connecting to verifier", "err", err)
+			return err
 		}
 	}
 
@@ -895,20 +900,22 @@ func Test20() error {
 	return nil
 }
 
-// function `Choose` project-scion/scion/private/app/path/path.go
+// function `Choose` from project-scion/scion/private/app/path/path.go
 // heavily influenced this fucntion
-func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []snet.Path, query string) (*snet.Conn, bool) {
+func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []snet.Path, query string) (*snet.Conn, bool, error) {
 	var fabridQuery fabridquery.Expressions
-	var msgPayload bool
+	var policyFulfilled bool
 
 	fabridQuery, err := fabridquery.ParseFabridQuery(query)
 	if err != nil {
 		log.Error("Error while parsing fabrid query", "err", err)
+		return nil, false, err
 	}
 
 	localIA, err := scionDaemon.LocalIA(ctx)
 	if err != nil {
 		log.Error("Error while extracting localIA", "err", err)
+		return nil, false, err
 	}
 
 	fabridConfig := scionpath.FabridConfig{
@@ -940,6 +947,7 @@ func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []sn
 		)
 		if err != nil {
 			log.Error("creating fabrid path from scion path", "err", err)
+			return nil, false, err 
 		}
 
 		resPath := snetpath.Path{
@@ -951,13 +959,15 @@ func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []sn
 		}
 
 		validFabridPaths = append(validFabridPaths, resPath)
-		msgPayload = true
+		policyFulfilled = true
+		log.Info("fabridConnection: ", "policiesAccepted", pols.Accepted(), "policies", pols.Policies())
 	}
 
 	if len(validFabridPaths) == 0 {
 		fabridQuery, err = fabridquery.ParseFabridQuery("0-0#0,0@0")
 		if err != nil {
 			log.Error("Error while parsing fabrid query", "err", err)
+			return nil, false, err 
 		}
 
 		targetPath:= paths[0]
@@ -974,6 +984,7 @@ func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []sn
 			pols.Policies(), &fabridConfig, scionDaemon.FabridKeys)
 		if err != nil {
 			log.Error("creating fabrid path from scion path", "err", err)
+			return nil, false, err 
 		}
 
 		resPath := snetpath.Path{
@@ -985,15 +996,17 @@ func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []sn
 		}
 
 		validFabridPaths = append(validFabridPaths, resPath)
-		msgPayload = false
+		policyFulfilled = false
 	}
 	
+	log.Info("fabridConnect:", "policyFulfilled", policyFulfilled)
 	targetPath := findShortestOrderedPath(validFabridPaths)
 
 	farbidDataplane := targetPath.Dataplane()
 	nextHop := targetPath.UnderlayNextHop()
 	if nextHop == nil {
 		log.Error("No next hop found")
+		return nil, false, fmt.Errorf("no next hop found") 
 	}
 
 	remoteFarbid := snet.UDPAddr{
@@ -1012,9 +1025,10 @@ func fabridConnect(ctx context.Context, scionDaemon daemon.Connector, paths []sn
 	verifierConnection, err := socketFactory.Dial(ctx, "udp", &listenAddr, &remoteFarbid)
 	if err != nil {
 		log.Error("Error while connecting to verifier", "err", err)
+		return nil, false, err
 	}
 
-	return verifierConnection, msgPayload
+	return verifierConnection, policyFulfilled, nil
 }
 
 func Test30() error {
@@ -1038,7 +1052,11 @@ func Test30() error {
 	}
 
 	query := "0-0#0,0@0"
-	verifierConnection, _ := fabridConnect(ctx, scionDaemon, paths, query)
+	verifierConnection, _, err := fabridConnect(ctx, scionDaemon, paths, query)
+	if err != nil {
+		log.Error("Error while finding fabrid connection to verifier", "err", err)
+		return err
+	}
 
 	msg := lib.Test{
 		ID: lib.FabridConnectivityTest, 
