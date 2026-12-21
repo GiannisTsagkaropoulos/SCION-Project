@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"math"
@@ -34,6 +35,7 @@ var remote snet.UDPAddr
 // The port of your SCION daemon.
 const daemonPort = 30255
 const rcvBufLimit = 65535
+const maxProbeSize = 8999
 
 func main() {
 	// DO NOT MODIFY THIS FUNCTION
@@ -1508,7 +1510,431 @@ func Test40() error {
 	}
 }
 
+type packetTooBigError struct {
+	mtu uint16
+}
+
+func (e *packetTooBigError) Error() string {
+	return fmt.Sprintf("SCMP packet-too-big (announced MTU %d)", e.mtu)
+}
+
+type mtuSCMPHandler struct{}
+
+func (mtuSCMPHandler) Handle(pkt *snet.Packet) error {
+	tooBig, ok := pkt.Payload.(snet.SCMPPacketTooBig)
+	if ok {
+		return &packetTooBigError{mtu: tooBig.MTU}
+	}
+	return fmt.Errorf("unexpected SCMP response: %T", pkt.Payload)
+}
+
+type mtuProbeConfig struct {
+	conn snet.PacketConn
+	source snet.SCIONAddress
+	destination snet.SCIONAddress
+	srcPort uint16
+	dstPort uint16
+	payload []byte
+}
+
+type mtuPathMeasurement struct {
+	path snet.Path
+	links [][]string
+	announced int
+	maxAccepted int
+}
+
+// Was so common in test 50 that i decided to port that to function
+func logAndReturnError(err error) error {
+	log.Error("MTU discovery failed", "err", err)
+	return err
+}
+
+// Create a SCION packet whose serialized size is exactly size bytes.
+func create_packet_given_size(size int, packet *snet.Packet) error {
+	payload, ok := packet.Payload.(snet.UDPPayload)
+	if !ok {
+		return fmt.Errorf("expected UDP payload, got %T", packet.Payload)
+	}
+
+	basePayload := append([]byte(nil), payload.Payload...)
+
+	if err := packet.Serialize(); err != nil {
+		return fmt.Errorf("serialize packet: %w", err)
+	}
+
+	headerSize := len(packet.Bytes) - len(basePayload)
+	targetPayloadSize := size - headerSize
+
+	if targetPayloadSize < len(basePayload) {
+		return fmt.Errorf("target size %d is smaller than minimum packet size %d",
+			size, len(packet.Bytes))
+	}
+
+	payload.Payload = append(
+		basePayload,
+		make([]byte, targetPayloadSize-len(basePayload))...,
+	)
+
+	for i := len(basePayload); i < len(payload.Payload); i++ {
+		payload.Payload[i] = ' '
+	}
+
+	packet.Payload = payload
+
+	if err := packet.Serialize(); err != nil {
+		return fmt.Errorf("serialize padded packet: %w", err)
+	}
+
+	if len(packet.Bytes) != size {
+		return fmt.Errorf("packet size is %d, expected %d", len(packet.Bytes), size)
+	}
+
+	return nil
+}
+
+func pathLinks(metadata *snet.PathMetadata) ([][]string) {
+	links := make([][]string, 0, len(metadata.Interfaces)/2)
+
+	for i := 0; i < len(metadata.Interfaces); i += 2 {
+		currInterfaces := metadata.Interfaces[i:i+2]
+
+		first := currInterfaces[0].String()
+		second := currInterfaces[1].String()
+
+		if second < first {
+			first, second = second, first
+		}
+
+		links = append(links, []string{first,second})
+	}
+
+	return links
+}
+
+func createLinkID(link []string) string {
+	return "LINK:" + link[0] + "--" + link[1]
+}
+
+func pathContainsLink(links [][]string, targetLink string) bool {
+	for _, link := range links {
+		if createLinkID(link) == targetLink {
+			return true
+		}
+	}
+	return false
+}
+
+// Send packet of given size throught the given path
+// Returns false if a packet with size = the announced MTU fails
+func probePathMTU(config mtuProbeConfig, path snet.Path, size int) (bool, error) {
+	nextHop := path.UnderlayNextHop()
+	if nextHop == nil {
+		return false, fmt.Errorf("Path has no next hop")
+	}
+
+	packet := &snet.Packet{
+		PacketInfo: snet.PacketInfo{
+			Source: config.source,
+			Destination: config.destination,
+			Path: path.Dataplane(),
+			Payload: snet.UDPPayload{
+				SrcPort: config.srcPort,
+				DstPort: config.dstPort,
+				Payload: config.payload,
+			},
+		},
+	}
+
+	err := create_packet_given_size(size, packet)
+	if err != nil {
+		return false, err
+	}
+
+	err = config.conn.WriteTo(packet, nextHop)
+	if err != nil {
+		return false, fmt.Errorf("Error while sending packet packet of size %d: %w", size, err)
+	}
+
+	var response snet.Packet
+	err = config.conn.ReadFrom(&response, &net.UDPAddr{})
+	// this was created in pair the the SCMP handler from llm, when asked for client code that 
+	// can handle this non fatal error without failing
+	if err != nil {
+		var tooBig *packetTooBigError
+		if errors.As(err, &tooBig) {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("Error while reading response from packet of size %d: %w", size, err)
+	}
+
+	return true, nil
+}
+
+func findHighestAcceptedPathMTU(config mtuProbeConfig, path snet.Path, index int) (mtuPathMeasurement, error) {
+	metadata := path.Metadata()
+	if metadata == nil {
+		return mtuPathMeasurement{}, fmt.Errorf("Path %d has no metadata", index)
+	}
+
+	announced := int(metadata.MTU)
+	links:= pathLinks(metadata)
+
+	low := announced
+	high := maxProbeSize
+
+	// Check whether the path accepts the maximum probe size
+	accepted, err := probePathMTU(config, path, high)
+	if err != nil {
+		return mtuPathMeasurement{}, fmt.Errorf("maximum probe on path %d: %w", index, err)
+	}
+
+	// Binary search to find largest accepted probe
+	if accepted {
+		low = high
+	} else {
+		for high-low > 1 {
+			mid := low + (high-low)/2
+
+			accepted, err = probePathMTU(config, path, mid)
+			if err != nil {
+				return mtuPathMeasurement{}, fmt.Errorf(
+					"binary-search probe on path %d: %w", index, err,
+				)
+			}
+
+			if accepted {
+				low = mid
+			} else {
+				high = mid
+			}
+		}
+	}
+
+	return mtuPathMeasurement{
+		path: path,
+		links: links,
+		announced: announced,
+		maxAccepted:low,
+	}, nil
+}
+
+// From all highest accepted mtu and announced mtus of packets, find the link that announced wrong mtu
+func findMislabeledLink(measurements []mtuPathMeasurement) ([]string, int, error) {
+	var candidates [][]string
+	faultyAnnouncedMTU := 0
+
+	for _, measurement := range measurements {
+		if measurement.maxAccepted <= measurement.announced {
+			continue
+		}
+
+		linksOnPath := make(map[string][]string, len(measurement.links))
+
+		for _, link := range measurement.links {
+			linksOnPath[createLinkID(link)] = link
+		}
+
+		if faultyAnnouncedMTU == 0 {
+			faultyAnnouncedMTU = measurement.announced
+			candidates = measurement.links
+			continue
+		}
+
+		// Bad link might appear in >=1 path. I want to keep links that are common in all bad paths
+		var commonLinks [][]string
+
+		for _, candidate := range candidates {
+			_, exists := linksOnPath[createLinkID(candidate)]
+			if exists {
+				commonLinks = append(commonLinks, candidate)
+			}
+		}
+
+		candidates = commonLinks
+	}
+
+	// Remove candidates that appear on paths with a higher announced MTU.
+	var remainingLinks [][]string
+
+	for _, candidate := range candidates {
+		found := false
+
+		for _, measurement := range measurements {
+			if measurement.announced > faultyAnnouncedMTU &&
+				pathContainsLink(measurement.links, createLinkID(candidate)) {
+				found = true
+				break
+			}
+		}
+
+		if !found {
+			remainingLinks = append(remainingLinks, candidate)
+		}
+	}
+
+	candidates = remainingLinks
+
+	if len(candidates) != 1 {
+		return nil, 0, fmt.Errorf("Did not find exactly 1 bad link. Found %d instead", len(candidates))
+	}
+
+	return candidates[0], faultyAnnouncedMTU, nil
+}
+
+func findHighestMTUBound(measurements []mtuPathMeasurement, faultyLink []string) (int, snet.Path, error) {
+	targetLink := createLinkID(faultyLink)
+
+	bestMTU := 0
+	var bestPath snet.Path
+
+	for _, measurement := range measurements {
+		if !pathContainsLink(measurement.links, targetLink) {
+			continue
+		}
+
+		if measurement.maxAccepted > bestMTU {
+			bestMTU = measurement.maxAccepted
+			bestPath = measurement.path
+		}
+	}
+
+	return bestMTU, bestPath, nil
+}
+
 func Test50() error {
-	// TODO
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second*1000))
+	defer cancel()
+	
+	daemonAddress := fmt.Sprintf("[%s]:%d", local, daemonPort)
+	scionDaemon, err := daemon.NewService(daemonAddress).Connect(ctx)
+	if err != nil {
+		log.Error("Error while connecting to SCION daemon", "err", err)
+		return err 
+	}
+	log.Info("Successful connection to daemon");
+	defer scionDaemon.Close()
+
+	var paths []snet.Path
+	paths, err = retrievePaths(scionDaemon, remote.IA, ctx)
+	if err != nil {
+		log.Error("Error retrieving paths", "err", err)
+		return err
+	}
+
+	socketFactory := snet.SCIONNetwork{Topology: scionDaemon, SCMPHandler: mtuSCMPHandler{}}
+
+	listenAddr := net.UDPAddr{IP: net.ParseIP(local),Port: 31000}
+	packetConn, err := socketFactory.OpenRaw(ctx, &listenAddr)
+	if err != nil {
+		return logAndReturnError(fmt.Errorf("Error while opening SCION connection: %w", err))
+	}
+	defer packetConn.Close()
+
+
+	probePayload, err := json.Marshal(lib.Test{ID: lib.MTUDiscoveryTest, Payload: ""})
+	if err != nil {
+		return logAndReturnError(fmt.Errorf("Error while creating payload: %w", err))
+	}
+
+	localIA, err := scionDaemon.LocalIA(ctx)
+	if err != nil {
+		return logAndReturnError(fmt.Errorf("Error while retrieving local IA: %w", err))
+	}
+
+	localHost, err := addr.ParseHost(local)
+	if err != nil {
+		return logAndReturnError(fmt.Errorf("Error while parsing local host: %w", err))
+	}
+
+	remoteHost, err := addr.ParseHost(remote.Host.IP.String())
+	if err != nil {
+		return logAndReturnError(fmt.Errorf("Error while parsing remote host: %w", err))
+	}
+
+	config := mtuProbeConfig{
+		conn: packetConn,
+		source: snet.SCIONAddress{
+			IA:   localIA,
+			Host: localHost,
+		},
+		destination: snet.SCIONAddress{
+			IA:   remote.IA,
+			Host: remoteHost,
+		},
+		srcPort: uint16(listenAddr.Port),
+		dstPort: uint16(remote.Host.Port),
+		payload: probePayload,
+	}
+	
+	measurements := make([]mtuPathMeasurement, 0, len(paths))
+	for i, path := range paths {
+		measurement, err := findHighestAcceptedPathMTU(config, path, i)
+		if err != nil {
+			return logAndReturnError(err)
+		}
+
+		measurements = append(measurements, measurement)
+	}
+
+	faultyLink, _, err := findMislabeledLink(measurements)
+	if err != nil {
+		return logAndReturnError(err)
+	}
+
+	bestMTU, bestPath, err := findHighestMTUBound(measurements, faultyLink)
+	if err != nil {
+		return logAndReturnError(err)
+	}
+
+	answer, err := json.Marshal(lib.Test{
+		ID: lib.MTUDiscoveryTest,
+		Payload: lib.MTUAnswer{
+			Link: faultyLink,
+			MTU:  bestMTU,
+		},
+	})
+	if err != nil {
+		return logAndReturnError(fmt.Errorf("Error while creating answer. %w", err))
+	}
+
+	nextHop := bestPath.UnderlayNextHop()
+
+	finalPacket := &snet.Packet{
+		PacketInfo: snet.PacketInfo{
+			Source: config.source,
+			Destination: config.destination,
+			Path: bestPath.Dataplane(),
+			Payload: snet.UDPPayload{
+				SrcPort: config.srcPort,
+				DstPort: config.dstPort,
+				Payload: answer,
+			},
+		},
+	}
+
+	if err := packetConn.WriteTo(finalPacket, nextHop); err != nil {
+		return logAndReturnError(fmt.Errorf("Error while sending answer. %w", err))
+	}
+
+	var response snet.Packet
+	if err := packetConn.ReadFrom(&response, &net.UDPAddr{}); err != nil {
+		return logAndReturnError(fmt.Errorf("Error while reading answer's response %w", err))
+	}
+
+	reply, _ := response.Payload.(snet.UDPPayload)
+	
+	var result lib.TestResult
+	err = json.Unmarshal(reply.Payload, &result)
+	if err != nil {
+		return logAndReturnError(fmt.Errorf("Error while parsing response %w", err))
+	}
+
+	if result.State != lib.TestPassed {
+		return logAndReturnError(fmt.Errorf("Test 50 failed"))
+	}
+
+	log.Info("Test 50 passed")
 	return nil
 }
